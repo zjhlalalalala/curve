@@ -1,0 +1,63 @@
+name: 每月自动更新国债曲线数据
+on:
+  schedule:
+    # 每月 1-7 日每天尝试两次（北京时间 09:00 / 12:00 = UTC 01:00 / 04:00），
+    # 由下方"首个工作日判断"步骤控制：仅本月第一个工作日才真正抓取，其余日子直接跳过。
+    - cron: '0 1 1-7 * *'
+    - cron: '0 4 1-7 * *'
+  workflow_dispatch:       # 支持在 Actions 页面手动触发（不受工作日限制）
+
+permissions:
+  contents: write
+
+concurrency:
+  group: treasury-update
+  cancel-in-progress: false
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    steps:
+      - name: 检出仓库
+        uses: actions/checkout@v4
+
+      - name: 设置 Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: 判断今天是否为本月第一个工作日（北京时间，周六日除外）
+        id: check
+        run: |
+          node -e "
+          const d = new Date(new Date().toLocaleString('en-US', { timeZone: 'Asia/Shanghai' }));
+          const y = d.getFullYear(), m = d.getMonth();
+          let fwd = null;
+          for (let day = 1; day <= 7; day++) {
+            const t = new Date(y, m, day);
+            if (t.getMonth() !== m) break;
+            const wd = t.getDay();
+            if (wd !== 0 && wd !== 6) { fwd = day; break; }
+          }
+          const isFWD = fwd !== null && d.getDate() === fwd;
+          console.log('北京时间今天=' + d.getDate() + '日，本月第一个工作日=' + fwd + '日 → ' + (isFWD ? '执行抓取' : '跳过'));
+          require('fs').appendFileSync(process.env.GITHUB_OUTPUT, 'is_first_wd=' + (isFWD ? 'true' : 'false') + '\n');
+          "
+
+      - name: 抓取中债数据生成 treasury_curves.json
+        if: steps.check.outputs.is_first_wd == 'true'
+        run: node update_treasury.mjs
+
+      - name: 提交（有变化才提交）
+        if: steps.check.outputs.is_first_wd == 'true'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add treasury_curves.json
+          if git diff --cached --quiet; then
+            echo "数据无变化，跳过提交"
+          else
+            git commit -m "自动更新: $(TZ='Asia/Shanghai' date +'%Y-%m-%d %H:%M')"
+            git push
+            echo "已提交并推送"
+          fi
