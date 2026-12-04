@@ -44,7 +44,7 @@ jobs:
           require('fs').appendFileSync(process.env.GITHUB_OUTPUT, 'is_first_wd=' + (isFWD ? 'true' : 'false') + '\n');
           "
 
-      - name: 抓取中债数据生成 treasury_curves.json
+      - name: 抓取中债数据生成国债+政府债 JSON
         if: steps.check.outputs.is_first_wd == 'true'
         run: node update_treasury.mjs
 
@@ -53,7 +53,7 @@ jobs:
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add treasury_curves.json
+          git add treasury_curves.json govbond_curves.json
           if git diff --cached --quiet; then
             echo "数据无变化，跳过提交"
           else
