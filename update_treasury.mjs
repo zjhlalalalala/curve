@@ -5,6 +5,11 @@
  *   返回 [{seriesData:[[期限年,利率%]×3651], worktime, ...}]，0~50Y 细网格，整数年全齐。
  * 生成 treasury_curves.json：上年末(ly) + 报告年内各月末 的 11 项关键期限
  *   （整数年直取 + 区间整数年算术平均，与报告内 pcKeyValues/CB_* 口径完全一致）。
+ * ★ 2026-12-04 加：政府债（地方政府债）单曲线 → govbond_curves.json
+ *   接口：GET https://yield.chinabond.com.cn/cbweb-czb-web/czb/czbQueryXy?zblx=xy&workTime=<日期>&qxmc=2
+ *   非工作日返回空数组 → 从月末锚点向前回溯 ≤12 天取首个有数据交易日（VBA GovBondFetch 同款），
+ *   date 标签用返回的 worktime（=实际工作日，即月末最后工作日口径）；
+ *   9 期限 1/2/3/5/7/10/15/20/30 年：精确匹配否则线性插值。
  * ★ 时点口径：月末若非工作日，回溯到该月最后一个工作日；gzr 与 date 标签都用该工作日
  *   （即期/750/60 三表同一评估日；中债对非工作日返回的曲线与最后工作日完全相同，但 worktime 回显请求日期，故必须自行回溯）。
  * 报告端 fetch raw.githubusercontent.com/.../treasury_curves.json（CORS:*）→ curveBlocksToCURVES。
@@ -14,6 +19,10 @@ import fs from 'node:fs';
 
 const CB_XY = 'https://yield.chinabond.com.cn/cbweb-mn/xy/init?gzr={d}&csz={w}';
 const CB_CHECK = 'https://yield.chinabond.com.cn/cbweb-mn/yc/checkWorkTime?worktime={d}';
+const GB_CZB = 'https://yield.chinabond.com.cn/cbweb-czb-web/czb/czbQueryXy?zblx=xy&workTime={d}&qxmc=2';
+const GB_TERMS = [1,2,3,5,7,10,15,20,30];
+const GB_LABELS = ['1年','2年','3年','5年','7年','10年','15年','20年','30年'];
+const GB_NAME = '政府债收益率曲线-当日';
 const CURVES = [
   { csz: 1,   name: '即期国债收益率曲线' },
   { csz: 750, name: '750日移动平均（750MA）' },
@@ -105,6 +114,49 @@ function keyValues(m) {
   out['21-40Y'] = avg(21, 40);
   return out;
 }
+/* ===== 政府债（地方政府债，qxmc=2）=====
+   单次请求：返回 [{seriesData:[[期限,利率%]×111], worktime,...}] 或空数组 []（非工作日/无数据）。
+   期限取值：精确匹配否则线性插值（VBA YieldAt 同款）。 */
+async function gbFetchSnap(dateStr, retries = 3) {
+  const url = GB_CZB.replace('{d}', dateStr);
+  for (let i = 0; i < retries; i++) {
+    try {
+      const r = await fetch(url, { headers: { 'User-Agent': 'Mozilla/5.0' }, signal: AbortSignal.timeout(30000) });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      const o = JSON.parse(await r.text());
+      if (Array.isArray(o) && o.length && o[0] && Array.isArray(o[0].seriesData) && o[0].seriesData.length) {
+        const wt = o[0].worktime || dateStr;
+        return { date: wt, series: o[0].seriesData.map(p => [Number(p[0]), Number(p[1])]) };
+      }
+      return null;                                    // 空数组 = 该日无数据（非工作日/数据未出）
+    } catch (e) {
+      console.log(`  gb retry ${i + 1}/${retries} ${dateStr}: ${String(e).slice(0, 90)}`);
+      await new Promise(r => setTimeout(r, 3000));
+    }
+  }
+  return null;
+}
+function gbYieldAt(series, term) {
+  for (const p of series) { if (Math.abs(p[0] - term) < 1e-6) return p[1]; }
+  let lo = null, hi = null;
+  for (const p of series) { if (p[0] <= term + 1e-9) lo = p; if (p[0] >= term - 1e-9 && !hi) hi = p; }
+  if (lo && hi && Math.abs(lo[0] - hi[0]) > 1e-9) return lo[1] + (hi[1] - lo[1]) * (term - lo[0]) / (hi[0] - lo[0]);
+  return lo ? lo[1] : (hi ? hi[1] : null);
+}
+/* 锚点回溯：从日历月末向前 ≤12 天取首个有数据且 1 年期有值的交易日；date 标签=返回 worktime */
+async function gbFetchAnchor(anchorISO) {
+  let d = new Date(anchorISO + 'T00:00:00Z');
+  for (let k = 0; k < 12; k++) {
+    const s = iso(d);
+    const snap = await gbFetchSnap(s);
+    if (snap && snap.series.length) {
+      const y1 = gbYieldAt(snap.series, 1);
+      if (y1 !== null && isFinite(y1)) return snap;
+    }
+    d.setUTCDate(d.getUTCDate() - 1);
+  }
+  return null;
+}
 async function main() {
   const { y: rptY, m: rptM } = reportPeriod();
   // 上年末与各月末统一回溯到最后一个工作日（即期/750/60 三表同一评估日）
@@ -158,5 +210,45 @@ async function main() {
   };
   fs.writeFileSync('treasury_curves.json', JSON.stringify(out), 'utf8');
   console.log('OK 已写入 treasury_curves.json，blocks=' + blocks.length + ' 时点=' + allDates.length);
+
+  /* ===== 政府债：上年末 + 报告年内各月末，回溯取首个有数据交易日，输出 govbond_curves.json ===== */
+  const gbAnchors = [`${rptY - 1}-12-31`, ...Array.from({length: rptM}, (_, i) => iso(monthEnd(rptY, i + 1)))];
+  const gbPts = [];   // {date, isLY, vals[9]}
+  for (const a of gbAnchors) {
+    const snap = await gbFetchAnchor(a);
+    if (snap) {
+      gbPts.push({
+        date: snap.date,
+        isLY: a.endsWith('12-31'),
+        vals: GB_TERMS.map(t => { const y = gbYieldAt(snap.series, t); return (y !== null && isFinite(y)) ? Math.round(y * 1e4) / 1e4 : null; })
+      });
+      console.log(`  政府债 ${snap.date}（锚点 ${a}）完成`);
+    } else {
+      console.warn(`  WARN 政府债锚点 ${a} 回溯 12 天无数据`);
+    }
+  }
+  if (gbPts.length >= 2) {
+    const gbRows = gbPts.map((p, i) => ({
+      date: p.date,
+      isLY: p.isLY || undefined,
+      isNow: i === gbPts.length - 1 || undefined,
+      vals: p.vals
+    }));
+    const gbOut = {
+      meta: {
+        source: '中国债券信息网 czbQueryXy（qxmc=2，地方政府债即期，VBA GovBondFetch 同款回溯）',
+        generated: beijingNow().toISOString().replace('T', ' ').slice(0, 16) + ' (UTC+8)',
+        reportPeriod: `${rptY}M${String(rptM).padStart(2, '0')}`,
+        lastYearEnd: gbPts[0].isLY ? gbPts[0].date : null,
+        dates: gbPts.map(p => p.date),
+        keys: GB_TERMS.map(t => t + '年')
+      },
+      blocks: [{ name: GB_NAME, tenors: GB_LABELS, rows: gbRows }]
+    };
+    fs.writeFileSync('govbond_curves.json', JSON.stringify(gbOut), 'utf8');
+    console.log('OK 已写入 govbond_curves.json，时点=' + gbPts.length + '（' + gbPts[0].date + ' … ' + gbPts[gbPts.length - 1].date + '）');
+  } else {
+    console.error('政府债抓取失败（时点不足），不写 govbond_curves.json（保留上一次数据）');
+  }
 }
 main().catch(e => { console.error(e); process.exit(1); });

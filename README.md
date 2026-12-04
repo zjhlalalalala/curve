@@ -1,23 +1,29 @@
-# treasury-curve-monthly（国债收益率曲线月度自动更新）
+# treasury-curve-monthly（国债+政府债收益率曲线月度自动更新）
 
-每月月初由 GitHub Actions 自动从中国债券信息网抓取**国债即期 / 750工作日移动平均 / 60工作日移动平均**三表
-（上年末 + 报告年内各月末，11 项关键期限），提交 `treasury_curves.json` 供偿付能力分析报告读取。
+每月月初由 GitHub Actions 自动从中国债券信息网抓取：
+- **国债**即期 / 750工作日移动平均 / 60工作日移动平均 三表（上年末 + 报告年内各月末，11 项关键期限）→ `treasury_curves.json`
+- **政府债（地方政府债）**单曲线（上年末 + 报告年内各月末，9 期限）→ `govbond_curves.json`
 
 ## 数据口径
 
-- 接口：`https://yield.chinabond.com.cn/cbweb-mn/xy/init?gzr=<日期>&csz=<工作日数>`（bxjInit「保险合同准备金计量基准」页）
+- 国债接口：`https://yield.chinabond.com.cn/cbweb-mn/xy/init?gzr=<日期>&csz=<工作日数>`（bxjInit「保险合同准备金计量基准」页）
   - `csz=1` → 即期（1个工作日均值）；`csz=750/60` → 官方 750/60 工作日移动平均
   - 返回 0~50Y 细网格 JSON（3651 点），非交易日自动返回最近可得数据
-- 关键期限 11 项：1/5/10/15/20/30/50Y 直取整数年；1-10Y / 1-15Y / 1-20Y / 21-40Y = 区间内**整数年**算术平均
-- 时点：上年末（上一年 12-31，作较年初锚点）+ 报告年内各月末；报告期 = 最新完整自然月
+  - 关键期限 11 项：1/5/10/15/20/30/50Y 直取整数年；1-10Y / 1-15Y / 1-20Y / 21-40Y = 区间内**整数年**算术平均
+- 政府债接口：`https://yield.chinabond.com.cn/cbweb-czb-web/czb/czbQueryXy?zblx=xy&workTime=<日期>&qxmc=2`
+  - 非工作日返回空数组 → 从月末锚点向前回溯 ≤12 天取首个有数据交易日（VBA GovBondFetch 同款）
+  - 9 期限 1/2/3/5/7/10/15/20/30 年：精确匹配否则线性插值
+- **时点口径（两类数据一致）**：月末若非工作日，回溯到该月**最后一个工作日**；gzr 请求参数与 date 标签都用该工作日；
+  即期/750/60 三表同一评估日。上年末（上一年 12-31 回溯版）作较年初锚点。报告期 = 最新完整自然月。
 - 较上月(BP)/较年初(BP) 由报告端统一计算，本仓库只存原始关键期限值
 
 ## 文件结构
 
 ```
 ├─ .github/workflows/update-treasury.yml   # 定时任务：每月第一个工作日 北京时间 09:00 / 12:00
-├─ update_treasury.mjs                     # 抓取脚本（Node 20+，零依赖）
-├─ treasury_curves.json                    # 输出（首次上传可用本地生成的一份，之后 CI 每月覆盖）
+├─ update_treasury.mjs                     # 抓取脚本（Node 20+，零依赖，一次运行输出两个 JSON）
+├─ treasury_curves.json                    # 国债三表输出
+├─ govbond_curves.json                     # 政府债单表输出
 └─ README.md
 ```
 
